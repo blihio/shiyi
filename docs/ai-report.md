@@ -4,8 +4,7 @@
 > 采集环境：Windows 11 / Python 3.12.3 / CPU 推理 / 无 GPU
 > 采集日期：2026-12-07
 
-本报告给出《拾忆》智能检索部分的**实测**结果，包括模型选型依据、性能数据、
-检索召回率与人物归组阈值标定。文中所有数字均为在本机实际运行得到，可用文末步骤复现。
+本报告记录《拾忆》的模型选型、性能实测、检索召回率、人物归组阈值标定，以及人物合并和拆分的接口验证。
 
 ---
 
@@ -46,6 +45,15 @@
 
 > 变化主要来自图片分辨率与检出人脸数量。
 
+### CPU 分项耗时
+
+模型预热后，选取 Eileen Collins、Mae Jemison、Sally Ride 各 1 张单人照，分别计时 `detect_faces` 与 `encode_image`，均包含读图和预处理。
+
+| 处理步骤 | 中位数 | 范围 |
+|---|---|---|
+| 人脸检测和特征提取 | 0.206 s | 0.198 ~ 0.217 s |
+| Chinese-CLIP 图片编码 | 0.214 s | 0.213 ~ 0.236 s |
+
 ### 语义检索（`POST /search` = 中文编码 + 全库余弦排序）
 
 | 查询 | 端到端耗时 | Top-1 相似度 |
@@ -75,7 +83,7 @@
 ### 评测方法
 
 - 评测集：`ai/eval/labels.json`，**18 条中文查询**，每条人工标注应命中的照片
-- 指标：Recall@10 = 每人查询 Top-10 结果中命中期望照片的比例，再对所有查询取平均
+- 指标：Recall@10 = 每条查询在前 10 个结果中命中的标注照片比例，再对所有查询取平均
 - 脚本：`ai/eval/run_eval.py`
 
 ### 结果
@@ -95,6 +103,8 @@ Recall@10 = 98.9%（18 条查询的平均召回率）
 ```
 
 **18 条查询中 17 条完全命中**，唯一未满的一条是"宇航员肖像"（5 张中命中 4 张）。
+
+复核时用 `5d54cdc` 的历史演示快照中可用的 **36 张原图**重建向量索引，覆盖 `labels.json` 中的全部照片 ID。真实模式重跑 18 条查询，逐条命中数与上表一致。原性能采集使用的是 38 张照片的演示库。
 
 ### 典型检索案例
 
@@ -117,7 +127,7 @@ Recall@10 = 98.9%（18 条查询的平均召回率）
 
 用库里 **6 个已知身份、20 张肖像**（Mae Jemison 5 张、Sally Ride 4 张、
 Eileen Collins 2 张、Peggy Whitson 3 张、Sunita Williams 3 张、Chris Hadfield 3 张），
-计算所有人脸两两之间的余弦距离：
+用真实模式从原图重新提取向量，每张都检出 1 张人脸。使用 `ai/person_match.py` 中的 `_cosine_distance` 计算两两距离：
 
 - **同人距离**：同一身份不同照片之间的 26 对
 - **异人距离**：不同身份之间的 164 对
@@ -144,16 +154,24 @@ Eileen Collins 2 张、Peggy Whitson 3 张、Sunita Williams 3 张、Chris Hadfi
 
 ### 结论
 
-**`ai/person_match.py` 中 `THRESHOLD = 0.5` 是合适的**：
-在本数据集上同人召回 100%、异人误合并 0%，且距离下限 0.45 仍留有余量，
-对光照/角度差异更大的真实照片也有容忍度。
+复算得到相同的距离分布。当前默认阈值 **0.5** 在这 20 张肖像上保留了全部同人配对，也分开了全部异人配对。
 
-> 局限：本数据集只有 6 个身份，样本量小。若真实相册里人物更多，
-> 建议把阈值下调到 0.45 更保守（同人召回 92.3%，误合并仍为 0）。
+> 以上比例按配对统计，样本限于 6 个身份的单人照。
 
 ---
 
-## 5. 已知局限
+## 5. 人物合并和拆分验证
+
+用真实演示库中的 Eileen Collins 和 Sally Ride 分组验证。SQLite 和 AI 向量索引均使用临时副本。操作后通过 `GET /api/people` 和按人物筛选的照片列表检查结果，并读取落盘的 AI 索引。
+
+| 操作 | 人物和封面 | AI 索引 |
+|---|---|---|
+| `POST /api/people/merge`，将 Sally Ride 合入 Eileen Collins | 两组各 4 张，合并后 8 张。Sally Ride 分组消失，保留 `01-collins-portrait.jpg` 及其裁剪框 | 8 条人脸向量归到保留分组，原分组已移除 |
+| `POST /api/people/:id/split`，拆出原封面照片 | 从 8 张变为 7 张，改用 `08-sts7-crew.jpg`，接口返回新的封面裁剪框 | 分组剩 7 条人脸向量。拆出的照片向量仍在，可以继续参与检索 |
+
+---
+
+## 6. 已知局限
 
 | 局限 | 说明 | 现状 |
 |---|---|---|
@@ -165,7 +183,9 @@ Eileen Collins 2 张、Peggy Whitson 3 张、Sunita Williams 3 张、Chris Hadfi
 
 ---
 
-## 6. 复现步骤
+## 7. 复现步骤
+
+检索评测需要使用与 `ai/eval/labels.json` 中照片 ID 对应的演示索引。复核时从对应原图重建索引，保留原照片 ID。
 
 ```powershell
 # 1. 确认依赖与模型
@@ -175,12 +195,11 @@ python check_env.py
 # 2. 确认 AI 服务在真实模式
 $env:MOCK_AI = "0"
 python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
-# 另开窗口
-curl http://127.0.0.1:8000/health     # 期望 {"status":"ok","mode":"real"}
+# 另开窗口，在仓库根目录运行
+Invoke-RestMethod http://127.0.0.1:8000/health     # mode 应为 real
 
 # 3. 跑检索评测
-cd ai
-python eval/run_eval.py
+python ai/eval/run_eval.py
 # 期望输出 Recall@10 = 98.9%
 
 # 4. 跑性能测量（可选）
@@ -193,4 +212,4 @@ python eval/run_eval.py
 |---|---|
 | `ai/eval/labels.json` | 18 条中文查询 → 期望照片 ID（人工标注） |
 | `ai/eval/queries.json` | 通用中文查询词表（20 条，供扩充） |
-| `ai/data/index.real.json` | 38 张照片的 512 维 CLIP 向量 + 40 条人脸向量（本地，不进仓库） |
+| `ai/data/index.real.json` | 真实模式的图片和人脸向量索引（本地，不进仓库） |
